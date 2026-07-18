@@ -6,10 +6,14 @@ $TestRepo = Join-Path $TestRoot 'repo with spaces'
 $OriginalHome = $env:HOME
 $PowerShellExecutable = (Get-Process -Id $PID).Path
 
-function Assert-True([bool]$Condition, [string]$Message) {
+function Test-Condition([bool]$Condition, [string]$Message) {
     if (-not $Condition) {
         throw $Message
     }
+}
+
+function Test-Contains([string]$Content, [string]$Needle, [string]$Message) {
+    Test-Condition $Content.Contains($Needle) $Message
 }
 
 function Get-FileFingerprint([string]$Path) {
@@ -41,35 +45,71 @@ function Invoke-Installer(
     return $Output
 }
 
-try {
-    [IO.Directory]::CreateDirectory($TestRoot) | Out-Null
-    Copy-Item -LiteralPath $RepoRoot -Destination $TestRepo -Recurse
-    $Installer = Join-Path $TestRepo 'install.ps1'
-
-    $FreshHome = Join-Path $TestRoot 'fresh home'
-    [IO.Directory]::CreateDirectory($FreshHome) | Out-Null
-    Invoke-Installer $FreshHome @('codex') | Out-Null
-    $FreshTarget = Join-Path (Join-Path $FreshHome '.codex') 'AGENTS.md'
-    Assert-True (Test-Path -LiteralPath $FreshTarget) 'Fresh installation did not create AGENTS.md.'
-    $FreshContent = [IO.File]::ReadAllText($FreshTarget)
-    Assert-True $FreshContent.Contains('<!-- global-agent-rules:start codex -->') 'Start marker is missing.'
-    Assert-True $FreshContent.Contains('<!-- global-agent-rules:end codex -->') 'End marker is missing.'
-
-    $RuleContent = [IO.File]::ReadAllText((Join-Path (Join-Path $TestRepo 'rules') 'codex.md')).TrimEnd([char[]]"`r`n")
-    $Pattern = '(?ms)^<!-- global-agent-rules:start codex -->\r?\n(.*?)^<!-- global-agent-rules:end codex -->'
-    $Match = [regex]::Match($FreshContent, $Pattern)
-    Assert-True $Match.Success 'Unable to extract the installed Codex block.'
+function Test-ManagedRules(
+    [string]$Provider,
+    [string]$TargetPath,
+    [string]$RulePath
+) {
+    $TargetContent = [IO.File]::ReadAllText($TargetPath)
+    $RuleContent = [IO.File]::ReadAllText($RulePath).TrimEnd([char[]]"`r`n")
+    $Pattern = '(?ms)^<!-- global-agent-rules:start ' + [regex]::Escape($Provider) + ' -->\r?\n(.*?)^<!-- global-agent-rules:end ' + [regex]::Escape($Provider) + ' -->'
+    $Match = [regex]::Match($TargetContent, $Pattern)
+    Test-Condition $Match.Success "Unable to extract the installed $Provider block."
     $InstalledRules = $Match.Groups[1].Value.TrimEnd([char[]]"`r`n")
     $NormalizedInstalled = $InstalledRules -replace "`r`n", "`n"
     $NormalizedRules = $RuleContent -replace "`r`n", "`n"
-    Assert-True ($NormalizedInstalled -ceq $NormalizedRules) 'Installed block does not exactly match rules/codex.md.'
+    Test-Condition ($NormalizedInstalled -ceq $NormalizedRules) "Installed $Provider block does not match its rule file."
+}
 
-    $FreshSnapshot = Get-FileFingerprint $FreshTarget
-    Invoke-Installer $FreshHome @('codex') | Out-Null
-    $FreshAfter = Get-FileFingerprint $FreshTarget
-    Assert-True ($FreshSnapshot -ceq $FreshAfter) 'Repeated installation changed identical content.'
-    $MarkerCount = [regex]::Matches([IO.File]::ReadAllText($FreshTarget), '(?m)^<!-- global-agent-rules:start codex -->\r?$').Count
-    Assert-True ($MarkerCount -eq 1) 'Repeated installation duplicated the managed block.'
+try {
+    [IO.Directory]::CreateDirectory((Join-Path $TestRepo 'rules')) | Out-Null
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'install.ps1') -Destination (Join-Path $TestRepo 'install.ps1')
+    Copy-Item -LiteralPath (Join-Path (Join-Path $RepoRoot 'rules') 'codex.md') -Destination (Join-Path (Join-Path $TestRepo 'rules') 'codex.md')
+    Copy-Item -LiteralPath (Join-Path (Join-Path $RepoRoot 'rules') 'claude.md') -Destination (Join-Path (Join-Path $TestRepo 'rules') 'claude.md')
+    $Installer = Join-Path $TestRepo 'install.ps1'
+    $CodexRule = Join-Path (Join-Path $TestRepo 'rules') 'codex.md'
+    $ClaudeRule = Join-Path (Join-Path $TestRepo 'rules') 'claude.md'
+
+    $CodexFingerprint = Get-FileFingerprint $CodexRule
+    $ClaudeFingerprint = Get-FileFingerprint $ClaudeRule
+    Test-Condition ($CodexFingerprint -ceq $ClaudeFingerprint) 'Codex and Claude rules differ.'
+
+    $HelpOutput = (Invoke-Installer $TestRoot @('-Help')) -join [Environment]::NewLine
+    Test-Contains $HelpOutput '.\install.ps1 check <codex|claude|all>' 'Help output does not describe check.'
+    Invoke-Installer $TestRoot @('help') | Out-Null
+
+    $MissingHome = Join-Path $TestRoot 'missing home'
+    [IO.Directory]::CreateDirectory($MissingHome) | Out-Null
+    $MissingOutput = (Invoke-Installer $MissingHome @('check', 'codex') $false) -join [Environment]::NewLine
+    Test-Contains $MissingOutput 'missing:' 'Check did not report a missing installation.'
+    Test-Condition (-not (Test-Path -LiteralPath (Join-Path $MissingHome '.codex'))) 'Check created the Codex directory.'
+
+    $DryHome = Join-Path $TestRoot 'dry home'
+    [IO.Directory]::CreateDirectory($DryHome) | Out-Null
+    $DryCreateOutput = (Invoke-Installer $DryHome @('all', '-DryRun')) -join [Environment]::NewLine
+    Test-Contains $DryCreateOutput 'would create:' 'Dry-run did not report a create operation.'
+    Test-Condition (-not (Test-Path -LiteralPath (Join-Path $DryHome '.codex'))) 'Dry-run created the Codex directory.'
+    Test-Condition (-not (Test-Path -LiteralPath (Join-Path $DryHome '.claude'))) 'Dry-run created the Claude directory.'
+
+    $FreshHome = Join-Path $TestRoot 'fresh home'
+    [IO.Directory]::CreateDirectory($FreshHome) | Out-Null
+    Invoke-Installer $FreshHome @('all') | Out-Null
+    $FreshCodex = Join-Path (Join-Path $FreshHome '.codex') 'AGENTS.md'
+    $FreshClaude = Join-Path (Join-Path $FreshHome '.claude') 'CLAUDE.md'
+    Test-Condition (Test-Path -LiteralPath $FreshCodex) 'Fresh installation did not create AGENTS.md.'
+    Test-Condition (Test-Path -LiteralPath $FreshClaude) 'Fresh installation did not create CLAUDE.md.'
+    Test-ManagedRules 'codex' $FreshCodex $CodexRule
+    Test-ManagedRules 'claude' $FreshClaude $ClaudeRule
+    $CurrentOutput = (Invoke-Installer $FreshHome @('check', 'all')) -join [Environment]::NewLine
+    Test-Contains $CurrentOutput 'current:' 'Check did not report current rules.'
+
+    $FreshCodexSnapshot = Get-FileFingerprint $FreshCodex
+    $FreshClaudeSnapshot = Get-FileFingerprint $FreshClaude
+    Invoke-Installer $FreshHome @('all') | Out-Null
+    Test-Condition ($FreshCodexSnapshot -ceq (Get-FileFingerprint $FreshCodex)) 'Repeated installation changed AGENTS.md.'
+    Test-Condition ($FreshClaudeSnapshot -ceq (Get-FileFingerprint $FreshClaude)) 'Repeated installation changed CLAUDE.md.'
+    $FreshBackups = @(Get-ChildItem -LiteralPath $FreshHome -Filter '*.bak.*' -File -Recurse)
+    Test-Condition ($FreshBackups.Count -eq 0) 'Unchanged installation created a backup.'
 
     $ExistingHome = Join-Path $TestRoot 'existing home'
     $ExistingDirectory = Join-Path $ExistingHome '.codex'
@@ -78,17 +118,66 @@ try {
     [IO.File]::WriteAllText($ExistingTarget, "# Personal Rules`r`n`r`nKeep this content.`r`n")
     Invoke-Installer $ExistingHome @('codex') | Out-Null
     $ExistingContent = [IO.File]::ReadAllText($ExistingTarget)
-    Assert-True $ExistingContent.Contains('# Personal Rules') 'Existing heading was not preserved.'
-    Assert-True $ExistingContent.Contains('Keep this content.') 'Existing content was not preserved.'
-    $Backups = @(Get-ChildItem -LiteralPath $ExistingDirectory -Filter 'AGENTS.md.bak.*')
-    Assert-True ($Backups.Count -eq 1) 'Existing-file installation did not create exactly one backup.'
+    Test-Contains $ExistingContent '# Personal Rules' 'Existing heading was not preserved.'
+    Test-Contains $ExistingContent 'Keep this content.' 'Existing content was not preserved.'
+    $ExistingBackups = @(Get-ChildItem -LiteralPath $ExistingDirectory -Filter 'AGENTS.md.bak.*' -File)
+    Test-Condition ($ExistingBackups.Count -eq 1) 'Existing-file installation did not create exactly one backup.'
 
-    $CodexRule = Join-Path (Join-Path $TestRepo 'rules') 'codex.md'
     [IO.File]::AppendAllText($CodexRule, "`n<!-- updated-test-rule -->`n")
+    $OutdatedOutput = (Invoke-Installer $ExistingHome @('check', 'codex') $false) -join [Environment]::NewLine
+    Test-Contains $OutdatedOutput 'outdated:' 'Check did not report outdated rules.'
+    $BeforeDryUpdate = Get-FileFingerprint $ExistingTarget
+    $BackupCountBefore = @(Get-ChildItem -LiteralPath $ExistingDirectory -Filter 'AGENTS.md.bak.*' -File).Count
+    $DryUpdateOutput = (Invoke-Installer $ExistingHome @('codex', '-DryRun')) -join [Environment]::NewLine
+    Test-Contains $DryUpdateOutput 'would update:' 'Dry-run did not report an update.'
+    Test-Condition ($BeforeDryUpdate -ceq (Get-FileFingerprint $ExistingTarget)) 'Dry-run update changed the target.'
+    $BackupCountAfter = @(Get-ChildItem -LiteralPath $ExistingDirectory -Filter 'AGENTS.md.bak.*' -File).Count
+    Test-Condition ($BackupCountBefore -eq $BackupCountAfter) 'Dry-run update created a backup.'
+
     Invoke-Installer $ExistingHome @('codex') | Out-Null
     $UpdatedContent = [IO.File]::ReadAllText($ExistingTarget)
-    Assert-True $UpdatedContent.Contains('<!-- updated-test-rule -->') 'Managed-block update was not installed.'
-    Assert-True $UpdatedContent.Contains('# Personal Rules') 'Managed-block update removed personal content.'
+    Test-Contains $UpdatedContent '<!-- updated-test-rule -->' 'Managed-block update was not installed.'
+    $BeforeDryUninstall = Get-FileFingerprint $ExistingTarget
+    $DryUninstallOutput = (Invoke-Installer $ExistingHome @('uninstall', 'codex', '-DryRun')) -join [Environment]::NewLine
+    Test-Contains $DryUninstallOutput 'would remove:' 'Dry-run did not report a removal.'
+    Test-Condition ($BeforeDryUninstall -ceq (Get-FileFingerprint $ExistingTarget)) 'Dry-run uninstall changed the target.'
+
+    Invoke-Installer $ExistingHome @('uninstall', 'codex') | Out-Null
+    $UninstalledContent = [IO.File]::ReadAllText($ExistingTarget)
+    Test-Contains $UninstalledContent '# Personal Rules' 'Uninstall removed personal content.'
+    Test-Condition (-not $UninstalledContent.Contains('<!-- global-agent-rules:start codex -->')) 'Uninstall left the managed block.'
+
+    $EmptyHome = Join-Path $TestRoot 'empty home'
+    $EmptyDirectory = Join-Path $EmptyHome '.codex'
+    [IO.Directory]::CreateDirectory($EmptyDirectory) | Out-Null
+    $EmptyTarget = Join-Path $EmptyDirectory 'AGENTS.md'
+    [IO.File]::WriteAllText($EmptyTarget, '')
+    Invoke-Installer $EmptyHome @('codex') | Out-Null
+    Test-ManagedRules 'codex' $EmptyTarget $CodexRule
+
+    $NoNewlineRepo = Join-Path $TestRoot 'no-newline repo'
+    [IO.Directory]::CreateDirectory((Join-Path $NoNewlineRepo 'rules')) | Out-Null
+    Copy-Item -LiteralPath $Installer -Destination (Join-Path $NoNewlineRepo 'install.ps1')
+    [IO.File]::WriteAllText((Join-Path (Join-Path $NoNewlineRepo 'rules') 'codex.md'), '# Rule without final newline')
+    [IO.File]::WriteAllText((Join-Path (Join-Path $NoNewlineRepo 'rules') 'claude.md'), '# Rule without final newline')
+    $NoNewlineHome = Join-Path $TestRoot 'no-newline home'
+    [IO.Directory]::CreateDirectory($NoNewlineHome) | Out-Null
+    $NoNewlineInstaller = Join-Path $NoNewlineRepo 'install.ps1'
+    Invoke-Installer $NoNewlineHome @('codex') $true $NoNewlineInstaller | Out-Null
+    $NoNewlineTarget = Join-Path (Join-Path $NoNewlineHome '.codex') 'AGENTS.md'
+    $NoNewlineContent = [IO.File]::ReadAllText($NoNewlineTarget)
+    Test-Condition ([regex]::IsMatch($NoNewlineContent, '(?m)^<!-- global-agent-rules:end codex -->\r?$')) 'End marker was not written on its own line.'
+    Invoke-Installer $NoNewlineHome @('check', 'codex') $true $NoNewlineInstaller | Out-Null
+
+    $CrLfHome = Join-Path $TestRoot 'crlf home'
+    $CrLfDirectory = Join-Path $CrLfHome '.codex'
+    [IO.Directory]::CreateDirectory($CrLfDirectory) | Out-Null
+    $CrLfTarget = Join-Path $CrLfDirectory 'AGENTS.md'
+    [IO.File]::WriteAllText($CrLfTarget, "# Personal`r`n`r`nKeep CRLF.`r`n")
+    Invoke-Installer $CrLfHome @('codex') | Out-Null
+    $CrLfContent = [IO.File]::ReadAllText($CrLfTarget)
+    Test-Condition (-not [regex]::IsMatch($CrLfContent, '(?<!\r)\n')) 'PowerShell installation did not preserve CRLF newlines.'
+    Invoke-Installer $CrLfHome @('check', 'codex') | Out-Null
 
     $MalformedHome = Join-Path $TestRoot 'malformed home'
     $MalformedDirectory = Join-Path $MalformedHome '.codex'
@@ -97,49 +186,83 @@ try {
     [IO.File]::WriteAllText($MalformedTarget, "personal`n<!-- global-agent-rules:start codex -->`nbroken`n")
     $MalformedSnapshot = Get-FileFingerprint $MalformedTarget
     Invoke-Installer $MalformedHome @('codex') $false | Out-Null
-    $MalformedAfter = Get-FileFingerprint $MalformedTarget
-    Assert-True ($MalformedSnapshot -ceq $MalformedAfter) 'Malformed marker failure changed the target.'
+    Test-Condition ($MalformedSnapshot -ceq (Get-FileFingerprint $MalformedTarget)) 'Missing-marker failure changed the target.'
 
-    Invoke-Installer $ExistingHome @('uninstall', 'codex') | Out-Null
-    $UninstalledContent = [IO.File]::ReadAllText($ExistingTarget)
-    Assert-True $UninstalledContent.Contains('# Personal Rules') 'Uninstall removed personal content.'
-    Assert-True (-not $UninstalledContent.Contains('<!-- global-agent-rules:start codex -->')) 'Uninstall left the managed block.'
-    Assert-True (-not $UninstalledContent.Contains('<!-- updated-test-rule -->')) 'Uninstall left managed rule content.'
+    $DuplicateHome = Join-Path $TestRoot 'duplicate home'
+    $DuplicateDirectory = Join-Path $DuplicateHome '.codex'
+    [IO.Directory]::CreateDirectory($DuplicateDirectory) | Out-Null
+    $DuplicateTarget = Join-Path $DuplicateDirectory 'AGENTS.md'
+    [IO.File]::WriteAllText($DuplicateTarget, "<!-- global-agent-rules:start codex -->`na`n<!-- global-agent-rules:end codex -->`n<!-- global-agent-rules:start codex -->`nb`n<!-- global-agent-rules:end codex -->`n")
+    Invoke-Installer $DuplicateHome @('check', 'codex') $false | Out-Null
 
-    $ClaudeHome = Join-Path $TestRoot 'claude home'
-    $ClaudeDirectory = Join-Path $ClaudeHome '.claude'
-    [IO.Directory]::CreateDirectory($ClaudeDirectory) | Out-Null
-    $ClaudeTarget = Join-Path $ClaudeDirectory 'CLAUDE.md'
-    [IO.File]::WriteAllText($ClaudeTarget, "@RTK.md`n`n# Personal Claude Rules`n")
-    $ClaudeSnapshot = Get-FileFingerprint $ClaudeTarget
-    Invoke-Installer $ClaudeHome @('claude') $false | Out-Null
-    $ClaudeAfter = Get-FileFingerprint $ClaudeTarget
-    Assert-True ($ClaudeSnapshot -ceq $ClaudeAfter) 'Missing Claude rule changed CLAUDE.md.'
+    $OrderHome = Join-Path $TestRoot 'order home'
+    $OrderDirectory = Join-Path $OrderHome '.codex'
+    [IO.Directory]::CreateDirectory($OrderDirectory) | Out-Null
+    $OrderTarget = Join-Path $OrderDirectory 'AGENTS.md'
+    [IO.File]::WriteAllText($OrderTarget, "<!-- global-agent-rules:end codex -->`nbroken`n<!-- global-agent-rules:start codex -->`n")
+    Invoke-Installer $OrderHome @('check', 'codex') $false | Out-Null
 
-    $AllHome = Join-Path $TestRoot 'all home'
-    [IO.Directory]::CreateDirectory($AllHome) | Out-Null
-    Invoke-Installer $AllHome @('all') $false | Out-Null
-    $AllCodexTarget = Join-Path (Join-Path $AllHome '.codex') 'AGENTS.md'
-    Assert-True (-not (Test-Path -LiteralPath $AllCodexTarget)) 'All preflight modified Codex before detecting missing Claude rules.'
+    $SymlinkHome = Join-Path $TestRoot 'symlink home'
+    $SymlinkDirectory = Join-Path $SymlinkHome '.codex'
+    [IO.Directory]::CreateDirectory($SymlinkDirectory) | Out-Null
+    $SymlinkReferent = Join-Path $SymlinkHome 'linked-AGENTS.md'
+    $SymlinkTarget = Join-Path $SymlinkDirectory 'AGENTS.md'
+    [IO.File]::WriteAllText($SymlinkReferent, "linked personal content`n")
+    New-Item -ItemType SymbolicLink -Path $SymlinkTarget -Target $SymlinkReferent | Out-Null
+    $SymlinkSnapshot = Get-FileFingerprint $SymlinkReferent
+    Invoke-Installer $SymlinkHome @('codex') $false | Out-Null
+    Test-Condition ((Get-Item -LiteralPath $SymlinkTarget -Force).LinkType -eq 'SymbolicLink') 'Installer replaced the symbolic link.'
+    Test-Condition ($SymlinkSnapshot -ceq (Get-FileFingerprint $SymlinkReferent)) 'Installer changed the symlink referent.'
 
-    $ClaudeRule = Join-Path (Join-Path $TestRepo 'rules') 'claude.md'
-    [IO.File]::WriteAllText($ClaudeRule, "# Shared Claude Rules`n")
-    Invoke-Installer $ClaudeHome @('claude') | Out-Null
-    $InstalledClaude = [IO.File]::ReadAllText($ClaudeTarget)
-    Assert-True $InstalledClaude.Contains('@RTK.md') 'Claude installation removed existing content.'
-    Assert-True $InstalledClaude.Contains('<!-- global-agent-rules:start claude -->') 'Claude installation did not create a managed block.'
-    Assert-True $InstalledClaude.Contains('# Shared Claude Rules') 'Claude installation did not install the rule file.'
+    $DanglingHome = Join-Path $TestRoot 'dangling home'
+    $DanglingDirectory = Join-Path $DanglingHome '.codex'
+    [IO.Directory]::CreateDirectory($DanglingDirectory) | Out-Null
+    $DanglingTarget = Join-Path $DanglingDirectory 'AGENTS.md'
+    New-Item -ItemType SymbolicLink -Path $DanglingTarget -Target (Join-Path $DanglingHome 'missing.md') | Out-Null
+    Invoke-Installer $DanglingHome @('codex') $false | Out-Null
+    Test-Condition ((Get-Item -LiteralPath $DanglingTarget -Force).LinkType -eq 'SymbolicLink') 'Installer replaced the dangling symbolic link.'
 
-    $ReadyAllHome = Join-Path $TestRoot 'ready all home'
-    [IO.Directory]::CreateDirectory($ReadyAllHome) | Out-Null
-    Invoke-Installer $ReadyAllHome @('all') | Out-Null
-    $ReadyCodexTarget = Join-Path (Join-Path $ReadyAllHome '.codex') 'AGENTS.md'
-    $ReadyClaudeTarget = Join-Path (Join-Path $ReadyAllHome '.claude') 'CLAUDE.md'
-    Assert-True (Test-Path -LiteralPath $ReadyCodexTarget) 'All installation did not create the Codex target.'
-    Assert-True (Test-Path -LiteralPath $ReadyClaudeTarget) 'All installation did not create the Claude target.'
-    Invoke-Installer $ReadyAllHome @('uninstall', 'all') | Out-Null
-    Assert-True (-not ([IO.File]::ReadAllText($ReadyCodexTarget).Contains('<!-- global-agent-rules:start codex -->'))) 'All uninstall left the Codex block.'
-    Assert-True (-not ([IO.File]::ReadAllText($ReadyClaudeTarget).Contains('<!-- global-agent-rules:start claude -->'))) 'All uninstall left the Claude block.'
+    $MissingRuleRepo = Join-Path $TestRoot 'missing-rule repo'
+    [IO.Directory]::CreateDirectory((Join-Path $MissingRuleRepo 'rules')) | Out-Null
+    Copy-Item -LiteralPath $Installer -Destination (Join-Path $MissingRuleRepo 'install.ps1')
+    Copy-Item -LiteralPath $CodexRule -Destination (Join-Path (Join-Path $MissingRuleRepo 'rules') 'codex.md')
+    $AllMissingHome = Join-Path $TestRoot 'all missing-rule home'
+    [IO.Directory]::CreateDirectory($AllMissingHome) | Out-Null
+    Invoke-Installer $AllMissingHome @('all') $false (Join-Path $MissingRuleRepo 'install.ps1') | Out-Null
+    $AllMissingCodex = Join-Path (Join-Path $AllMissingHome '.codex') 'AGENTS.md'
+    Test-Condition (-not (Test-Path -LiteralPath $AllMissingCodex)) 'All modified Codex before detecting a missing Claude rule.'
+
+    $AllMalformedHome = Join-Path $TestRoot 'all malformed home'
+    $AllMalformedCodexDirectory = Join-Path $AllMalformedHome '.codex'
+    $AllMalformedClaudeDirectory = Join-Path $AllMalformedHome '.claude'
+    [IO.Directory]::CreateDirectory($AllMalformedCodexDirectory) | Out-Null
+    [IO.Directory]::CreateDirectory($AllMalformedClaudeDirectory) | Out-Null
+    $AllMalformedCodex = Join-Path $AllMalformedCodexDirectory 'AGENTS.md'
+    [IO.File]::WriteAllText($AllMalformedCodex, "codex personal`n")
+    [IO.File]::WriteAllText((Join-Path $AllMalformedClaudeDirectory 'CLAUDE.md'), "<!-- global-agent-rules:start claude -->`nbroken`n")
+    $AllMalformedSnapshot = Get-FileFingerprint $AllMalformedCodex
+    Invoke-Installer $AllMalformedHome @('all') $false | Out-Null
+    Test-Condition ($AllMalformedSnapshot -ceq (Get-FileFingerprint $AllMalformedCodex)) 'All modified Codex before detecting malformed Claude markers.'
+
+    $AllSymlinkHome = Join-Path $TestRoot 'all symlink home'
+    $AllSymlinkClaudeDirectory = Join-Path $AllSymlinkHome '.claude'
+    [IO.Directory]::CreateDirectory($AllSymlinkClaudeDirectory) | Out-Null
+    $AllSymlinkReferent = Join-Path $AllSymlinkHome 'linked-CLAUDE.md'
+    [IO.File]::WriteAllText($AllSymlinkReferent, "linked Claude content`n")
+    New-Item -ItemType SymbolicLink -Path (Join-Path $AllSymlinkClaudeDirectory 'CLAUDE.md') -Target $AllSymlinkReferent | Out-Null
+    Invoke-Installer $AllSymlinkHome @('all') $false | Out-Null
+    $AllSymlinkCodex = Join-Path (Join-Path $AllSymlinkHome '.codex') 'AGENTS.md'
+    Test-Condition (-not (Test-Path -LiteralPath $AllSymlinkCodex)) 'All modified Codex before detecting a Claude symlink.'
+
+    Invoke-Installer $FreshHome @('uninstall', 'all') | Out-Null
+    Test-Condition (-not ([IO.File]::ReadAllText($FreshCodex).Contains('<!-- global-agent-rules:start codex -->'))) 'All uninstall left the Codex block.'
+    Test-Condition (-not ([IO.File]::ReadAllText($FreshClaude).Contains('<!-- global-agent-rules:start claude -->'))) 'All uninstall left the Claude block.'
+
+    $env:HOME = $null
+    $FallbackOutput = & $PowerShellExecutable -NoProfile -File $Installer codex -DryRun 2>&1
+    $FallbackExitCode = $LASTEXITCODE
+    Test-Condition ($FallbackExitCode -eq 0) "HOME fallback dry-run failed: $($FallbackOutput -join [Environment]::NewLine)"
+    Test-Contains ($FallbackOutput -join [Environment]::NewLine) ':' 'HOME fallback did not reach dry-run evaluation.'
 
     Write-Output 'ok: PowerShell installer functional tests passed'
 }

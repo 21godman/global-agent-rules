@@ -4,23 +4,57 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   shell:
+    timeout-minutes: 10
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out repository
+        # actions/checkout v4.3.1
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
       - name: Check shell syntax
         run: sh -n install.sh tests/install-sh.sh
+      - name: Run ShellCheck
+        if: runner.os == 'Linux'
+        run: shellcheck install.sh tests/install-sh.sh
       - name: Run shell tests
         run: ./tests/install-sh.sh
 
   powershell:
+    timeout-minutes: 10
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out repository
+        # actions/checkout v4.3.1
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Install PSScriptAnalyzer
+        shell: pwsh
+        run: Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force
+      - name: Run PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          $results = @(
+            Invoke-ScriptAnalyzer -Path .\install.ps1 -Severity Warning, Error
+            Invoke-ScriptAnalyzer -Path .\tests\install-ps1.ps1 -Severity Warning, Error
+          )
+          $results | Format-Table -AutoSize
+          if ($results.Count -gt 0) {
+            throw "PSScriptAnalyzer reported $($results.Count) issue(s)."
+          }
       - name: Run PowerShell tests
         shell: pwsh
         run: .\tests\install-ps1.ps1

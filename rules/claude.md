@@ -11,7 +11,7 @@
 
 - File modifications and verification are allowed within the user's requested scope. Preserve existing staged changes and unrelated user changes.
 - Requests to implement, fix, refactor, finish, or complete work do not authorize staging, committing, or modifying repository history.
-- If the user explicitly says `direct commit` or `直接 commit`, stage only the current task's changes and create a new commit. This does not authorize pushing, amending, merging, or creating tags. If unrelated staged changes cannot be preserved safely, stop and report the conflict.
+- If the user explicitly says `direct commit`, stage only the current task's changes and create a new commit. This does not authorize pushing, amending, merging, or creating tags. If unrelated staged changes cannot be preserved safely, stop and report the conflict.
 - Unless the user requests a direct commit, provide the following before asking for commit approval:
   1. Exact files changed.
   2. `git status --short`.
